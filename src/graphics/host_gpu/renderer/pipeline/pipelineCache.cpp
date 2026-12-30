@@ -1,3 +1,4 @@
+// KingStriker R2, 2026-12-31. Shader lookup and optional pacing counters.
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
 #include "common/alignment.h"
@@ -2613,10 +2614,20 @@ struct PipelineCache::ProgramCache {
 		input_info.stage = {.program = &permutation.program, .resources = &source.resources};
 		permutation.program.bindings.AdvancePushData(push_data_cursor);
 
-		std::array<size_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> counts {};
-		for (const auto& [key, entry]: programs) {
-			counts[static_cast<size_t>(key.stage)] += entry.permutations.size();
+		// Both disk hits and fresh compiles append here. No entry is removed.
+		if (KSShader::Options().enabled) {
+			++shader_counts[static_cast<size_t>(options.stage)];
+			source.last_permutation = source.permutations.size() - 1;
+		} else {
+			shader_counts.fill(0);
+			for (const auto& [key, entry]: programs) {
+				shader_counts[static_cast<size_t>(key.stage)] += entry.permutations.size();
+			}
 		}
+		if (KSShader::Options().stats) {
+			++KSShader::counters.added;
+		}
+		const auto& counts = shader_counts;
 		// Guest geometry shaders are compiled through the host mesh stage.
 		std::printf("Shaders: VS %zu | PS %zu | CS %zu | GS %zu | LS %zu | HS %zu | TES %zu\n",
 		            counts[static_cast<size_t>(ShaderType::Vertex)],
@@ -2808,7 +2819,7 @@ struct PipelineCache::ProgramCache {
 			return ShaderProgram {};
 		}
 		KYTY_PROFILER_BLOCK("ProgramCache::Get");
-		auto                                         entry = programs.find(lookup_key);
+		auto* entry = recent_programs.Find(lookup_key);
 		key_phase.End();
 		// Scoped to this call only: see GuestPageReadCache.
 		GuestPageReadCache                           clean_read_cache;
@@ -2832,7 +2843,7 @@ struct PipelineCache::ProgramCache {
 				runtime.workgroup_size[axis] = input_info.threads_num[axis];
 			}
 		}
-		if (entry != programs.end()) {
+		if (entry != nullptr) {
 			{
 				// One zone per refresh, named by the program (kept with KYTY_PROFILE_ZONES=0).
 				Profiler::Phases refresh_zone;
@@ -3035,7 +3046,7 @@ struct PipelineCache::ProgramCache {
 				Profiler::CommandZone::Annotate("skipped %s %016" PRIx64 ": reading its shader",
 				                                StageLabel(stage), params.hash);
 			};
-			if (entry == programs.end()) {
+			if (entry == nullptr) {
 				std::vector<uint8_t>          payload;
 				ShaderDiskCache::SourceRecord record;
 				bool                          loaded = false;
@@ -3073,14 +3084,15 @@ struct PipelineCache::ProgramCache {
 					}
 					{
 						std::unique_lock programs_lock(programs_mutex);
-						entry = programs.try_emplace(lookup_key, std::move(record.plan)).first;
+						const auto inserted = programs.try_emplace(lookup_key, std::move(record.plan));
+						entry = std::addressof(*inserted.first);
 					}
 					if (!MaterializeFirstUse(entry->second, runtime, stage, stage_name, params.hash)) {
 						return ShaderProgram {};
 					}
 				}
 			}
-			if (entry != programs.end()) {
+			if (entry != nullptr) {
 				BuildPermutationKey(permutation_key, source_key, entry->second.specialization,
 				                    push_data_cursor);
 				std::vector<uint8_t>               payload;
@@ -3261,7 +3273,7 @@ struct PipelineCache::ProgramCache {
 			// Remember the refusal: a skipped shader is dispatched again every frame, and
 			// re-deriving the same answer costs as much as a compile each time. (Not for an
 			// expansion: a later session learns its exclusions again.)
-			if (disk != nullptr && entry == programs.end() && lookup_key.function_code.empty()) {
+			if (disk != nullptr && entry == nullptr && lookup_key.function_code.empty()) {
 				std::vector<uint8_t> payload;
 				if (ShaderDiskCache::EncodeSourceRecord(true, false, nullptr, payload)) {
 					StoreEntry(true, params.hash, source_key, cached_source, payload);
@@ -3272,7 +3284,7 @@ struct PipelineCache::ProgramCache {
 		}
 		const bool uses_clock = UsesShaderClock(translated.program);
 		std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
-		if (entry == programs.end()) {
+		if (entry == nullptr) {
 			plan.emplace(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
 			if (disk != nullptr) {
 				std::vector<uint8_t> payload;
@@ -3290,10 +3302,11 @@ struct PipelineCache::ProgramCache {
 			unsupported.insert(lookup_key);
 			return ShaderProgram {};
 		}
-		if (entry == programs.end()) {
+		if (entry == nullptr) {
 			{
 				std::unique_lock programs_lock(programs_mutex);
-				entry = programs.try_emplace(lookup_key, std::move(*plan)).first;
+				const auto inserted = programs.try_emplace(lookup_key, std::move(*plan));
+				entry = std::addressof(*inserted.first);
 			}
 			if (!MaterializeFirstUse(entry->second, runtime, stage, stage_name, params.hash)) {
 				return ShaderProgram {};
@@ -3773,6 +3786,9 @@ struct PipelineCache::ProgramCache {
 	}
 
 	std::unordered_map<ProgramKey, SourceEntry, ProgramKeyHash>    programs;
+	KSShader::Recent<decltype(programs), KSShader::ProgramSlot, &KSShader::Counters::programs>
+	    recent_programs {programs};
+	std::array<size_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> shader_counts {};
 	// Round 97: set by GetComputeProgram for one Get: the expansion to use instead of expanding.
 	const std::vector<uint32_t>* forced_function_code = nullptr;
 	// Round 99: set by GetComputeProgram for one Get: the partition to expand
@@ -3783,7 +3799,7 @@ struct PipelineCache::ProgramCache {
 	// Taken exclusively by the GPU thread when it inserts into programs (entries are never
 	// erased, so pointers to them stay valid), shared by the draw-prep scanner's lookups.
 	std::shared_mutex                                              programs_mutex;
-	std::unordered_set<ProgramKey, ProgramKeyHash>                 unsupported;
+	KSShader::Rejected<ProgramKey, ProgramKeyHash>                 unsupported;
 	ShaderRecompiler::Decoder::ShaderFunctionExpander             function_expander;
 	// Round 93: compute shaders expanded with every table target (ExpandEveryTarget); round 94:
 	// and those whose expansion with every target was too big for it (EveryTargetWords).
@@ -4334,6 +4350,8 @@ PipelineCache::PipelineCache(GraphicContext& graphics)
               .float_image_atomics = Config::FloatImageAtomicsEnabled()},
           ShaderDiskCacheDirectory())) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	LOGF("KS Shader R2: %s, stats %s\n", KSShader::Options().enabled ? "active" : "off",
+	     KSShader::Options().stats ? "on" : "off");
 	// Round 118: KYTY_PARTITION_IDLE_MS=<ms> (0, the default: off): a partitioned shader runs only
 	// the partitions of the materials its dispatches reported within that time
 	// (ShaderCallPartitionIdle).
@@ -6036,7 +6054,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetGraphicsPipeline(
 		}
 		return nullptr;
 	};
-	if (auto iter = m_graphics_pipelines.find(key); iter != m_graphics_pipelines.end()) {
+	if (auto* iter = m_recent_graphics.Find(key); iter != nullptr) {
 		auto& found = *iter->second;
 		if (found.pending && !FinishPending(found)) {
 			if (defer == PipelineDefer::Allowed) {

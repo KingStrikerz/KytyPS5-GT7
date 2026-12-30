@@ -1,3 +1,4 @@
+// KingStriker R2, 2026-12-31. Shader lookup and optional pacing counters.
 // KingStriker R1 (2026-12-31) — opt-in reduction of renderer diagnostics.
 #include "graphics/host_gpu/gpuPhases.h"
 
@@ -6,6 +7,8 @@
 #include "graphics/host_gpu/renderer/bisect.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/ksRaceMode.h"
+#include "graphics/host_gpu/renderer/pipeline/ksFrameStats.h"
+#include "graphics/host_gpu/renderer/pipeline/ksShaderCache.h"
 
 #include <algorithm>
 #include <array>
@@ -222,8 +225,8 @@ bool TakeFrameHold() noexcept {
 	};
 	static Holds   s;
 	const uint64_t compile_skips = g_frame_compile_skips.exchange(0, std::memory_order_relaxed);
-	const uint64_t skips = g_frame_lookup_skips.exchange(0, std::memory_order_relaxed) +
-	                       (compiling ? compile_skips : 0u);
+	const uint64_t lookup_skips = g_frame_lookup_skips.exchange(0, std::memory_order_relaxed);
+	const uint64_t skips = lookup_skips + (compiling ? compile_skips : 0u);
 	const auto now = std::chrono::steady_clock::now();
 	s.frames++;
 	if (skips != 0) {
@@ -266,6 +269,27 @@ bool TakeFrameHold() noexcept {
 		s.in_a_row            = in_a_row;
 		s.shown               = shown;
 		s.held_since          = held_since;
+	}
+	if (KSShader::Options().stats) {
+		static KSShader::FrameWindow window;
+		if (!window.Started()) {
+			// Discard setup work before the baseline flip.
+			KSShader::counters = {};
+		}
+		KSShader::FrameSample sample {};
+		const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch());
+		if (window.Push(static_cast<uint64_t>(us.count()), hold, lookup_skips, compile_skips, sample)) {
+			auto& c = KSShader::counters;
+			LOGF("KS Frame R2: flips/s=%.2f p95_ms=%.2f p99_ms=%.2f intervals=%" PRIu64
+			     " held=%" PRIu64 " lookup_skips=%" PRIu64 " compile_skips=%" PRIu64
+			     " program_hits=%" PRIu64 "/%" PRIu64 " pipeline_hits=%" PRIu64 "/%" PRIu64
+			     " program_bypass=%" PRIu64 " pipeline_bypass=%" PRIu64
+			     " permutations_added=%" PRIu64 "\n",
+			     sample.flips_per_second, sample.p95_ms, sample.p99_ms, sample.intervals,
+			     sample.held, sample.lookup_skips, sample.compile_skips, c.programs.hits,
+			     c.programs.probes, c.graphics.hits, c.graphics.probes, c.programs.bypass, c.graphics.bypass, c.added);
+			c = {};
+		}
 	}
 	return hold;
 }

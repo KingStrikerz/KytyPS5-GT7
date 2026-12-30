@@ -1,0 +1,158 @@
+name: KingStriker R2 Shader and FPS Full Win64
+on:
+  push:
+    branches: [ r2-shader-fps ]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+concurrency:
+  group: r2-shader-fps-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: github.repository == 'KingStrikerz/KytyPS5-GT7'
+    runs-on: windows-2022
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup Visual Studio environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Test R2 shader keys, fallback and frame timing
+        shell: cmd
+        run: python tests/ksShaderCache.py
+
+      - name: Locate vcpkg
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $vcpkgRoot = Split-Path (Get-Command vcpkg).Source
+          $portHash = (Get-FileHash "$vcpkgRoot\ports\glslang\vcpkg.json" -Algorithm SHA256).Hash
+          "root=$vcpkgRoot" |
+            Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "port_hash=$($portHash.ToLowerInvariant())" |
+            Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Cache glslang
+        id: glslang_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.vcpkg.outputs.root }}\installed\x64-windows
+          key: glslang-${{ runner.os }}-${{ runner.arch }}-${{ steps.vcpkg.outputs.port_hash }}-tools-opt
+
+      - name: Install glslang
+        shell: pwsh
+        run: |
+          $vcpkgRoot = "${{ steps.vcpkg.outputs.root }}"
+          if ("${{ steps.glslang_cache.outputs.cache-hit }}" -ne "true") {
+            vcpkg install 'glslang[tools,opt]:x64-windows'
+            if ($LASTEXITCODE) { throw "vcpkg failed" }
+          }
+          "$vcpkgRoot\installed\x64-windows\tools\glslang" |
+            Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Qt 6.10.3
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.10.3"
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          cache: true
+
+      - name: Verify toolchain
+        shell: cmd
+        run: |
+          git --version
+          cmake --version
+          ninja --version
+          clang-cl --version
+          glslangValidator --version
+          echo Qt6_DIR=%Qt6_DIR%
+
+      # Round 150: the newest profile in pgo/ (from a recorded run; pgo/README.md), when this
+      # clang-cl reads it. Without one, or one this compiler can't read, the build is not
+      # profile-guided: a warning, not a failure.
+      - name: Profile for the optimized build
+        id: pgo
+        shell: pwsh
+        run: |
+          clang-cl --version
+          $profile = Get-ChildItem -Path pgo -Filter *.profdata -ErrorAction SilentlyContinue |
+            Sort-Object Name | Select-Object -Last 1
+          $arg = ""
+          if ($profile) {
+            $path = $profile.FullName.Replace('\', '/')
+            $probe = Join-Path $env:RUNNER_TEMP "pgo_probe.cpp"
+            "int main() { return 0; }" | Out-File -FilePath $probe -Encoding ascii
+            clang-cl /nologo /c "-fprofile-instr-use=$path" -Wno-profile-instr-unprofiled $probe "/Fo$env:RUNNER_TEMP\pgo_probe.obj"
+            if ($LASTEXITCODE -eq 0) {
+              $arg = "-DKYTY_PGO_USE=$path"
+              Write-Host "PGO: $($profile.Name)"
+            } else {
+              Write-Host "::warning::clang-cl can't read $($profile.Name): building without PGO"
+            }
+          } else {
+            Write-Host "PGO: no profile in pgo/"
+          }
+          "args=$arg" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          exit 0
+
+      - name: Configure
+        shell: cmd
+        run: |
+          cmake -S . -B _Build/windows ^
+            -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON ^
+            -DKYTY_CPU_ARCH=x86-64-v3 ^
+            ${{ steps.pgo.outputs.args }} ^
+            -DKYTY_BUILD_ORIGIN=Fork ^
+            -DKYTY_BUILD_REPOSITORY="%GITHUB_REPOSITORY%" ^
+            -DCMAKE_C_COMPILER=clang-cl ^
+            -DCMAKE_CXX_COMPILER=clang-cl ^
+            -DCMAKE_PREFIX_PATH="%Qt6_DIR%"
+
+      - name: Build and install both Windows executables
+        shell: cmd
+        run: |
+          cmake --build _Build/windows --target launcher --parallel 4
+          if errorlevel 1 exit /b 1
+          cmake --install _Build/windows --prefix _Build/windows/install
+      - name: Check launcher, engine, R1, R2 and Qt
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path '_Build/windows/install').Path
+          foreach ($file in @('launcher.exe','kyty_emulator.exe','libwinpthread-1.dll','Qt6Core.dll','Qt6Widgets.dll','Qt6Gui.dll','Qt6Network.dll','platforms/qwindows.dll','assets/sounds/trophy-unlock.wav')) {
+            if (!(Test-Path "$root/$file")) { throw "Missing $file" }
+          }
+          $exe = "$root/kyty_emulator.exe"
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('KS Race R1: ')) { throw "Missing R1 marker" }
+          if (![Text.Encoding]::ASCII.GetString($bytes).Contains('KS Shader R2: ')) { throw "Missing R2 marker" }
+          $usage = & $exe --help
+          if ($LASTEXITCODE -ne 0 -or ($usage -join ' ') -notmatch 'kyty_emulator --game') { throw "Startup failed" }
+          $usage | Select-Object -First 2
+          Copy-Item LICENSE, R1.md, R2.md -Destination $root
+          foreach ($mode in @('R1', 'R2')) {
+            $enabled = [int]($mode -eq 'R2')
+            @('@echo off', 'setlocal', 'cd /d "%~dp0"', "set KYTY_KS_SHADER_CACHE=$enabled", 'set KYTY_KS_SHADER_STATS=1', 'start "" /wait "%~dp0launcher.exe"', 'endlocal') |
+              Set-Content -Path "$root/Compare_$mode.cmd" -Encoding ascii
+          }
+          "Source https://github.com/$env:GITHUB_REPOSITORY/commit/$env:GITHUB_SHA" | Out-File "$root/BUILD_INFO.txt" -Encoding utf8
+          Get-FileHash $exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KingStriker-KytyPS5-GT7-R2-Full-Win64
+          path: |
+            _Build/windows/install/**
+            !_Build/windows/install/lib/**
+            !_Build/windows/install/include/**
+          if-no-files-found: error
+          retention-days: 14

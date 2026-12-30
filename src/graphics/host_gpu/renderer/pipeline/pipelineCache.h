@@ -1,9 +1,11 @@
+// KingStriker R2, 2026-12-31. Shader lookup and optional pacing counters.
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINECACHE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINECACHE_H_
 
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/pipeline/ksShaderCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
@@ -457,6 +459,8 @@ private:
 	std::vector<vk::Pipeline> m_quick_retired;
 	std::unordered_map<GraphicsPipelineKey, std::unique_ptr<Pipeline>, GraphicsPipelineKeyHash>
 	                                                        m_graphics_pipelines;
+	KSShader::Recent<decltype(m_graphics_pipelines), KSShader::GraphicsSlot, &KSShader::Counters::graphics>
+	    m_recent_graphics {m_graphics_pipelines};
 	std::unordered_map<uint64_t, std::unique_ptr<Pipeline>> m_compute_pipelines;
 	// Round 97: by shader hash, its last expansion whose compute pipeline is ready (the program id
 	// and the expanded code), run while a newer one compiles (GetComputeProgram); and the newer
