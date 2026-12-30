@@ -1,3 +1,4 @@
+// KingStriker R1 (2026-12-31) — opt-in reduction of renderer diagnostics.
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
 #include "common/alignment.h"
@@ -17,6 +18,7 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/frameGraph.h"
+#include "graphics/host_gpu/renderer/ksRaceMode.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/stallWatch.h"
@@ -2233,6 +2235,9 @@ struct SyncStats {
 SyncStats g_sync_stats;
 
 void RecordSync(uint64_t size, bool is_written, bool uploaded, double walk_s) {
+	if (!KSRace::Detailed()) {
+		return; // Only the histogram. The range walk and actual uploads are unchanged.
+	}
 	auto& st = g_sync_stats;
 	st.calls++;
 	st.uploads += uploaded ? 1 : 0;
@@ -2326,7 +2331,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
                                     bool is_texel_buffer) {
 	KYTY_PROFILER_FUNCTION();
 	const GpuPhases::Scope phase(GpuPhases::Phase::BufferSync);
-	if (t_guest_gpu_thread) {
+	if (t_guest_gpu_thread && KSRace::Detailed()) {
 		NoteSyncRepeat(vaddr, size, is_written, is_texel_buffer);
 	}
 	// Most calls (~22k a frame in a race) read a range whose tracker regions are all clean: what

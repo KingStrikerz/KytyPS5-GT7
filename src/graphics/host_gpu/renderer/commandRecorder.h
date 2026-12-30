@@ -1,3 +1,4 @@
+// KingStriker R1 (2026-12-31) — opt-in reduction of renderer diagnostics.
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDRECORDER_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDRECORDER_H_
 
@@ -5,6 +6,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/bisect.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/ksRaceMode.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
@@ -70,10 +72,14 @@ inline std::array<std::atomic<uint64_t>, Count> g_counts {};
 inline std::atomic<uint32_t>                    g_gap {0};
 
 inline void Add(Kind kind, uint64_t n = 1) noexcept {
-	g_counts[kind].fetch_add(n, std::memory_order_relaxed);
+	if (KSRace::Detailed()) {
+		g_counts[kind].fetch_add(n, std::memory_order_relaxed);
+	}
 }
 inline void Mark(uint32_t gap) noexcept {
-	g_gap.fetch_or(gap, std::memory_order_relaxed);
+	if (KSRace::Detailed()) {
+		g_gap.fetch_or(gap, std::memory_order_relaxed);
+	}
 }
 
 // Round 166: barrier calls by the source line that made them (the caller of the barrier helpers
@@ -314,7 +320,7 @@ public:
 	                     const vk::ImageMemoryBarrier* images,
 	                     const std::source_location& site = std::source_location::current()) const {
 		Touch();
-		{
+		if (KSRace::Detailed()) {
 			uint32_t layouts = 0;
 			for (uint32_t i = 0; i < image_count; i++) {
 				layouts += images[i].oldLayout != images[i].newLayout ? 1u : 0u;
@@ -581,7 +587,7 @@ public:
 	void beginRendering(const vk::RenderingInfo& info) const {
 		// A barrier cannot go inside the rendering: the batch's goes before it.
 		Touch();
-		{
+		if (KSRace::Detailed()) {
 			uint64_t loaded = 0;
 			for (uint32_t i = 0; i < info.colorAttachmentCount; i++) {
 				loaded += info.pColorAttachments[i].loadOp == vk::AttachmentLoadOp::eLoad ? 1u : 0u;
@@ -793,10 +799,12 @@ private:
 
 	// Round 172 (DynamicStateShadow).
 	[[nodiscard]] DynamicStateShadow* Shadow() const noexcept {
-		return m_scheduler != nullptr ? &m_scheduler->StateShadow() : nullptr;
+		return m_scheduler != nullptr && KSRace::Get().track_state
+		           ? &m_scheduler->StateShadow()
+		           : nullptr;
 	}
 	// Whether a state call can be left out: it sets what the command buffer holds already, and
-	// state:filter (or KYTY_STATE_FILTER=1) is on. The shadow follows every call either way.
+	// state:filter (or KYTY_STATE_FILTER=1) is on. KS skips tracking only without filtering or detailed diagnostics.
 	[[nodiscard]] bool Unchanged(DynamicStateShadow::Kind kind, const void* data,
 	                             size_t size) const {
 		auto* shadow = Shadow();
@@ -920,7 +928,7 @@ private:
 	}
 	void RecordBarrier2(const vk::DependencyInfo&   dependency,
 	                    const std::source_location& site) const {
-		{
+		if (KSRace::Detailed()) {
 			uint32_t layouts = 0;
 			bool     full    = false;
 			for (uint32_t i = 0; i < dependency.imageMemoryBarrierCount; i++) {
@@ -962,7 +970,7 @@ private:
 	}
 	void RecordCopy(vk::Buffer source, vk::Buffer destination, uint32_t count,
 	                const vk::BufferCopy* regions) const {
-		{
+		if (KSRace::Detailed()) {
 			uint64_t bytes = 0;
 			for (uint32_t i = 0; i < count; i++) {
 				bytes += regions[i].size;

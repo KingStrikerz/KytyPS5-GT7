@@ -1,9 +1,11 @@
+// KingStriker R1 (2026-12-31) — opt-in reduction of renderer diagnostics.
 #include "graphics/host_gpu/gpuPhases.h"
 
 #include "common/logging/log.h"
 #include "common/perfStats.h"
 #include "graphics/host_gpu/renderer/bisect.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/ksRaceMode.h"
 
 #include <algorithm>
 #include <array>
@@ -279,7 +281,13 @@ void NoteOp(bool dispatch, uint64_t key, uint64_t extra, uint64_t cycles, uint64
 }
 
 void Start() {
-	if (!EnabledFromEnvironment()) {
+	const auto& race = KSRace::Get();
+	if (race.requested) {
+		LOGF("KS Race R1: %s, state tracking %s (KYTY_KS_RACE)\n",
+		     race.active ? "active" : "inactive (diagnostic override)",
+		     race.track_state ? "on" : "off");
+	}
+	if (race.active || !EnabledFromEnvironment()) {
 		return;
 	}
 	Detail::t_on          = true;
